@@ -297,13 +297,22 @@ fn run_capture(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Pa
     } else {
         cmd.args(["-ss", &seek]).arg("-i").arg(video);
     }
-    let output = cmd
+    let child = cmd
         .args(["-map", "0:v:0", "-an", "-sn", "-frames:v", "1"])
         .args(["-vf", &filter_chain(o, info, t, tonemap)])
         .args(["-compression_level", &o.compression.to_string(), "-pred", "mixed"])
         .arg(out)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Could not run ffmpeg: {e}"))?;
+    // Remember the process so closing the app can stop it (see `shutdown`).
+    let pid = child.id();
+    RUNNING.lock().unwrap().push(pid);
+    let output = child.wait_with_output();
+    RUNNING.lock().unwrap().retain(|p| *p != pid);
+    let output = output.map_err(|e| format!("ffmpeg did not finish: {e}"))?;
     if output.status.success() && out.is_file() {
         Ok(())
     } else {
@@ -408,11 +417,75 @@ fn thumbnail(path: &Path, width: u32) -> Option<([usize; 2], Vec<u8>)> {
     Some(([small.width() as usize, small.height() as usize], small.into_raw()))
 }
 
+/// ffmpeg processes currently capturing (process ids).
+static RUNNING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Called when the app closes: stop ffmpeg captures still running (they are separate
+/// processes and would otherwise finish writing after Screenly exits), then delete this
+/// process's half-written `.capture-…` files.
+pub fn shutdown() {
+    let pids: Vec<u32> = std::mem::take(&mut *RUNNING.lock().unwrap());
+    for pid in &pids {
+        let _ = command(Path::new("taskkill")).args(["/F", "/T", "/PID", &pid.to_string()]).output();
+    }
+    let prefix = format!(".capture-{}-", std::process::id());
+    let Ok(dirs) = std::fs::read_dir(temp_base()) else { return };
+    for dir in dirs.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        if let Ok(files) = std::fs::read_dir(&dir) {
+            for f in files.flatten() {
+                if f.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&dir); // only when empty
+    }
+}
+
+/// Where screenshots go when no output folder is set: `%TEMP%\Screenly`.
+/// Everything in here is temporary and cleaned up automatically.
+pub fn temp_base() -> PathBuf {
+    std::env::temp_dir().join(crate::config::APP_NAME)
+}
+
+/// True for screenshots Screenly wrote to its temp folder (never the user's own folder).
+pub fn is_temp_capture(path: &Path) -> bool {
+    path.starts_with(temp_base())
+}
+
+/// Delete a temp screenshot and its video folder once that folder is empty.
+pub fn remove_temp_capture(path: &Path) {
+    if !is_temp_capture(path) {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent().filter(|d| *d != temp_base()) {
+        let _ = std::fs::remove_dir(dir); // only succeeds when empty
+    }
+}
+
+/// Remove temp screenshot folders left behind by a crash or a killed app (older than `max_age`).
+pub fn purge_stale_temp(max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(temp_base()) else { return };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old {
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+    }
+}
+
 /// `<output dir or %TEMP%\Screenly>\<video name>`.
 pub fn output_dir(s: &ScreenSettings, video: &Path) -> PathBuf {
     let base = Some(PathBuf::from(s.output_dir.trim()))
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::env::temp_dir().join(crate::config::APP_NAME));
+        .unwrap_or_else(temp_base);
     base.join(file_stem(video))
 }
 
@@ -436,6 +509,25 @@ mod tests {
         let t = timestamps(4, 1000.0, 24.0);
         assert_eq!(t, vec![50.0, 262.5, 475.0, 687.5]);
         assert_eq!(timestamps(1, 100.0, 25.0), vec![5.0]);
+    }
+
+    #[test]
+    fn temp_capture_cleanup() {
+        let dir = temp_base().join("cleanup-test-video.mkv");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("cleanup-test-video.mkv,00_00_01.png");
+        std::fs::write(&shot, b"x").unwrap();
+        assert!(is_temp_capture(&shot));
+        remove_temp_capture(&shot);
+        assert!(!shot.exists() && !dir.exists(), "file and empty folder removed");
+
+        // Files outside the temp folder are never touched.
+        let mine = std::env::temp_dir().join("screenly-not-temp-capture.png");
+        std::fs::write(&mine, b"x").unwrap();
+        assert!(!is_temp_capture(&mine));
+        remove_temp_capture(&mine);
+        assert!(mine.exists());
+        let _ = std::fs::remove_file(mine);
     }
 
     #[test]

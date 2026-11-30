@@ -14,7 +14,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-egui-8b5cf6?logo=rust&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-6d28d9">
   <img alt="Hosts" src="https://img.shields.io/badge/image%20hosts-22-a78bfa">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.5.0-4c1d95">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.6.0-4c1d95">
 </p>
 
 ---
@@ -120,7 +120,19 @@ Handy for Explorer's *Open with* / *Send to* menus.
 | What | Where |
 |---|---|
 | Settings, logins, API keys | `%APPDATA%\Screenly\config\settings.json` (plain JSON, only on your PC) |
-| Screenshots | `%TEMP%\Screenly\<video name>\` – or the folder you choose in Settings |
+| Screenshots | `%TEMP%\Screenly\<video name>\` – temporary, cleaned up automatically (below) – or a folder you choose in Settings (kept) |
+
+**Temporary screenshots never pile up.** ffmpeg needs a real file to write each frame to,
+so captures land in `%TEMP%\Screenly` and are deleted:
+
+- right after they upload successfully,
+- when you remove them from the list, *Clear all*, or open another video,
+- when you retake screenshots (frames you didn't send to Upload),
+- when you close the app – including captures that were still running,
+- and at the next start if the app ever crashed.
+
+Failed uploads keep their file until one of the above, so *Retry failed* still works.
+Screenshots saved to your own output folder are never deleted.
 
 Set the `SCREENLY_SETTINGS` environment variable to use a different settings file
 (portable setup or separate profiles).

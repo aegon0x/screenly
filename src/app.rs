@@ -5,7 +5,7 @@ use crate::hosts::{self, UploadOutput, Uploader};
 use crate::screens::{self, CaptureOpts, Shot, VideoInfo};
 use crate::theme::{self, ACCENT, BORDER, CARD, CARD_HOVER, DANGER, MUTED, SIDEBAR, SUCCESS, TEXT, WARN};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -82,6 +82,8 @@ pub struct App {
     shot_gen: u64,
     shots_dir: Option<PathBuf>,
     auto_capture: bool,
+    /// Screenshots this session wrote to the temp folder (deleted automatically).
+    temp_shots: HashSet<PathBuf>,
     // Misc
     logo: Option<egui::TextureHandle>,
     toast: Option<(String, Instant)>,
@@ -93,6 +95,8 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
         let settings = Settings::load();
+        // Temp screenshots left by a crash / killed app in an earlier session.
+        std::thread::spawn(|| screens::purge_stale_temp(Duration::from_secs(6 * 3600)));
         let (tx, rx) = channel();
         let mut app = Self {
             page: Page::Upload,
@@ -116,6 +120,7 @@ impl App {
             shot_gen: 0,
             shots_dir: None,
             auto_capture: false,
+            temp_shots: HashSet::new(),
             logo: theme::logo_rgba().map(|([w, h], px)| {
                 cc.egui_ctx.load_texture(
                     "logo",
@@ -151,6 +156,32 @@ impl App {
     }
 
     // ------------------------------------------------------------ helpers
+
+    /// Empty the upload list, deleting any of its temp screenshots.
+    fn clear_files(&mut self) {
+        for f in std::mem::take(&mut self.files) {
+            self.delete_temp_shot(&f.path);
+        }
+        self.status.clear();
+        self.elapsed = None;
+    }
+
+    /// Delete a screenshot if it lives in Screenly's temp folder (never the user's files).
+    fn delete_temp_shot(&mut self, path: &Path) {
+        if screens::is_temp_capture(path) {
+            screens::remove_temp_capture(path);
+            self.temp_shots.remove(path);
+        }
+    }
+
+    /// Delete this session's temp screenshots that are not waiting in the upload list.
+    fn discard_unqueued_shots(&mut self) {
+        let queued: HashSet<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
+        let unused: Vec<PathBuf> = self.temp_shots.iter().filter(|p| !queued.contains(*p)).cloned().collect();
+        for p in unused {
+            self.delete_temp_shot(&p);
+        }
+    }
 
     fn toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
@@ -323,11 +354,12 @@ impl App {
             return;
         }
         // A different video starts a fresh job: clear the previous upload list.
-        if self.video.as_ref() != Some(&path) && !self.uploading && !self.files.is_empty() {
-            self.files.clear();
-            self.status.clear();
-            self.elapsed = None;
-            self.toast("New video — upload list cleared");
+        if self.video.as_ref() != Some(&path) && !self.uploading {
+            if !self.files.is_empty() {
+                self.clear_files();
+                self.toast("New video — upload list cleared");
+            }
+            self.discard_unqueued_shots();
         }
         self.video = Some(path.clone());
         self.video_info = None;
@@ -376,6 +408,7 @@ impl App {
 
         self.shot_gen += 1;
         let gen = self.shot_gen;
+        self.discard_unqueued_shots();
         self.slots = times.iter().map(|t| ShotSlot::Pending(*t)).collect();
         self.capturing = true;
         self.shots_dir = Some(dir.clone());
@@ -440,6 +473,11 @@ impl App {
                     let ok = self.files.iter().filter(|f| matches!(f.status, FileStatus::Done(_))).count();
                     let failed = self.files.iter().filter(|f| matches!(f.status, FileStatus::Failed(_))).count();
                     self.status = format!("{ok} uploaded, {failed} failed");
+                    let uploaded: Vec<PathBuf> =
+                        self.files.iter().filter(|f| matches!(f.status, FileStatus::Done(_))).map(|f| f.path.clone()).collect();
+                    for p in uploaded {
+                        self.delete_temp_shot(&p);
+                    }
                     let (_, bbcode) = self.outputs();
                     if self.settings.auto_copy && !bbcode.is_empty() {
                         self.copy(ctx, bbcode, "BBCode");
@@ -481,6 +519,9 @@ impl App {
                                     egui::TextureOptions::LINEAR,
                                 )
                             });
+                            if screens::is_temp_capture(&shot.path) {
+                                self.temp_shots.insert(shot.path.clone());
+                            }
                             ShotSlot::Done { shot, texture, selected: true }
                         }
                         Err(e) => ShotSlot::Failed(t, e),
@@ -620,9 +661,7 @@ impl App {
                 ui.label(RichText::new(format!("Images  ({})", self.files.len())).size(16.0).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(!self.uploading && !self.files.is_empty(), egui::Button::new("Clear all")).clicked() {
-                        self.files.clear();
-                        self.status.clear();
-                        self.elapsed = None;
+                        self.clear_files();
                     }
                     if ui.add_enabled(!self.uploading, egui::Button::new("+ Add images…")).clicked() {
                         self.pick_files();
@@ -642,7 +681,8 @@ impl App {
                     file_list(ui, &self.files, self.uploading, &mut remove, &mut copy_link);
                 });
                 if let Some(i) = remove {
-                    self.files.remove(i);
+                    let f = self.files.remove(i);
+                    self.delete_temp_shot(&f.path);
                 }
                 if let Some(link) = copy_link {
                     self.copy(ctx, link, "Link");
@@ -1535,4 +1575,14 @@ fn fmt_size(bytes: u64) -> String {
 fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+}
+
+/// Closing the app removes every temp screenshot from this session, uploaded or not.
+impl Drop for App {
+    fn drop(&mut self) {
+        screens::shutdown();
+        for p in std::mem::take(&mut self.temp_shots) {
+            screens::remove_temp_capture(&p);
+        }
+    }
 }

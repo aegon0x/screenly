@@ -1,4 +1,4 @@
-//! Main window: sidebar navigation, Upload, Screenshots and Settings pages.
+//! Main window: sidebar navigation, Upload page (images and video screenshots) and Settings.
 
 use crate::config::{AuthMethod, BbStyle, HostId, Separator, Settings, ThumbMode, UploadTarget};
 use crate::hosts::{self, UploadOutput, Uploader};
@@ -7,7 +7,7 @@ use crate::theme::{self, ACCENT, BORDER, CARD, CARD_HOVER, DANGER, MUTED, SIDEBA
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Upload,
-    Screens,
     Settings,
 }
 
@@ -40,16 +39,17 @@ enum TestState {
 enum ShotSlot {
     Pending(f64),
     Working(f64),
-    Done { shot: Shot, texture: Option<egui::TextureHandle>, selected: bool },
+    Done { shot: Shot, texture: Option<egui::TextureHandle> },
     Failed(f64, String),
 }
 
+/// Upload messages carry the upload run id, so results of a cancelled run are ignored.
 enum Msg {
-    Status(String),
-    Started(usize),
-    Finished(usize, Result<UploadOutput, String>),
-    AllDone,
-    Fatal(String),
+    Status(u64, String),
+    Started(u64, usize),
+    Finished(u64, usize, Result<UploadOutput, String>),
+    AllDone(u64),
+    Fatal(u64, String),
     Test(HostId, Result<String, String>),
     Probed(PathBuf, Result<VideoInfo, String>),
     ShotStarted(u64, usize),
@@ -68,6 +68,8 @@ pub struct App {
     started: Option<Instant>,
     elapsed: Option<Duration>,
     status: String,
+    upload_run: u64,
+    cancel: Option<Arc<AtomicBool>>,
     // Settings
     selected_host: HostId,
     host_filter: String,
@@ -84,6 +86,8 @@ pub struct App {
     auto_capture: bool,
     /// Screenshots this session wrote to the temp folder (deleted automatically).
     temp_shots: HashSet<PathBuf>,
+    /// Screenshot files of the open video (selected or not).
+    frames: HashSet<PathBuf>,
     // Misc
     logo: Option<egui::TextureHandle>,
     toast: Option<(String, Instant)>,
@@ -108,6 +112,8 @@ impl App {
             started: None,
             elapsed: None,
             status: String::new(),
+            upload_run: 0,
+            cancel: None,
             selected_host: HostId::Imgbox,
             host_filter: String::new(),
             show_secret: false,
@@ -121,6 +127,7 @@ impl App {
             shots_dir: None,
             auto_capture: false,
             temp_shots: HashSet::new(),
+            frames: HashSet::new(),
             logo: theme::logo_rgba().map(|([w, h], px)| {
                 cc.egui_ctx.load_texture(
                     "logo",
@@ -136,23 +143,80 @@ impl App {
         app
     }
 
-    /// Command line / "Open with": a video opens in Screenshots (`--capture` also starts
-    /// capturing), images go to the upload queue, `--settings` opens Settings.
+    /// Command line / "Open with": images go to the upload list, a video is opened and
+    /// screenshots are taken, `--settings` opens Settings. (`--capture` is accepted for
+    /// compatibility; a video is always captured now.)
     fn open_args(&mut self, args: Vec<PathBuf>, ctx: &egui::Context) {
         if args.iter().any(|a| a.as_os_str() == "--settings") {
             self.page = Page::Settings;
         }
-        let capture = args.iter().any(|a| a.as_os_str() == "--capture");
-        let (videos, images): (Vec<PathBuf>, Vec<PathBuf>) =
-            args.into_iter().filter(|a| a.is_file()).partition(|p| !hosts::is_supported_image(p));
+        self.add_paths(args.into_iter().filter(|a| a.is_file()).collect(), ctx);
+    }
+
+    /// Images go to the upload list; anything else is treated as a video (ffprobe decides).
+    fn add_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let (images, videos): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| hosts::is_supported_image(p));
+        if let Some(v) = videos.first() {
+            if videos.len() > 1 {
+                self.toast("One video at a time — using the first one");
+            }
+            self.load_video(v.clone(), ctx);
+        }
         if !images.is_empty() {
             self.add_files(images);
         }
-        if let Some(v) = videos.into_iter().next() {
-            self.auto_capture = capture;
-            self.load_video(v, ctx);
-            self.page = Page::Screens;
+        self.page = Page::Upload;
+    }
+
+    fn push_file(&mut self, path: PathBuf) {
+        if self.files.iter().any(|f| f.path == path) {
+            return;
         }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        self.files.push(FileItem { path, size, status: FileStatus::Pending });
+    }
+
+    /// Keep the video's frames in time order (they finish out of order when captured in parallel).
+    fn sort_frames(&mut self) {
+        let idx: Vec<usize> = self.files.iter().enumerate().filter(|(_, f)| self.frames.contains(&f.path)).map(|(i, _)| i).collect();
+        let mut taken: Vec<FileItem> = idx.iter().rev().map(|&i| self.files.remove(i)).collect();
+        taken.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
+        for (pos, item) in idx.into_iter().zip(taken) {
+            self.files.insert(pos, item);
+        }
+    }
+
+    /// Close the open video: drop its frames from the list and delete the temp files.
+    fn remove_video(&mut self) {
+        let frames = std::mem::take(&mut self.frames);
+        self.files.retain(|f| !frames.contains(&f.path));
+        self.video = None;
+        self.video_info = None;
+        self.slots.clear();
+        self.shots_dir = None;
+        self.probing = false;
+        self.discard_unqueued_shots();
+    }
+
+    /// "Clear all": the upload list and the open video.
+    fn clear_all(&mut self) {
+        self.remove_video();
+        self.clear_files();
+    }
+
+    fn cancel_upload(&mut self) {
+        if let Some(c) = self.cancel.take() {
+            c.store(true, Ordering::SeqCst);
+        }
+        self.upload_run += 1; // ignore late results of the cancelled run
+        self.uploading = false;
+        self.elapsed = self.started.map(|s| s.elapsed());
+        for f in &mut self.files {
+            if matches!(f.status, FileStatus::Uploading) {
+                f.status = FileStatus::Pending;
+            }
+        }
+        self.status = "Cancelled".into();
     }
 
     // ------------------------------------------------------------ helpers
@@ -218,13 +282,17 @@ impl App {
         }
     }
 
-    fn pick_files(&mut self) {
+    fn pick_files(&mut self, ctx: &egui::Context) {
+        let both: Vec<&str> = hosts::IMAGE_EXTS.iter().chain(screens::VIDEO_EXTS).copied().collect();
         if let Some(paths) = rfd::FileDialog::new()
-            .set_title("Select images")
+            .set_title("Select images or a video")
+            .add_filter("Images and videos", &both)
             .add_filter("Images", hosts::IMAGE_EXTS)
+            .add_filter("Videos", screens::VIDEO_EXTS)
+            .add_filter("All files", &["*"])
             .pick_files()
         {
-            self.add_files(paths);
+            self.add_paths(paths, ctx);
         }
     }
 
@@ -288,6 +356,10 @@ impl App {
         self.started = Some(Instant::now());
         self.elapsed = None;
         self.status = "Preparing…".into();
+        self.upload_run += 1;
+        let run = self.upload_run;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
 
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -299,21 +371,24 @@ impl App {
                 let _ = tx.send(m);
                 ctx.request_repaint();
             };
-            let uploader = match Uploader::prepare(target, &settings, &|s| send(Msg::Status(s))) {
+            let uploader = match Uploader::prepare(target, &settings, &|s| send(Msg::Status(run, s))) {
                 Ok(u) => Arc::new(u),
-                Err(e) => return send(Msg::Fatal(e)),
+                Err(e) => return send(Msg::Fatal(run, e)),
             };
             let queue = Arc::new(Mutex::new(jobs));
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
-                    let (queue, uploader, tx, ctx) = (queue.clone(), uploader.clone(), tx.clone(), ctx.clone());
+                    let (queue, uploader, tx, ctx, cancel) = (queue.clone(), uploader.clone(), tx.clone(), ctx.clone(), cancel.clone());
                     std::thread::spawn(move || loop {
+                        if cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let job = queue.lock().unwrap().pop_front();
                         let Some((i, path)) = job else { break };
-                        let _ = tx.send(Msg::Started(i));
+                        let _ = tx.send(Msg::Started(run, i));
                         ctx.request_repaint();
                         let result = uploader.upload(&path);
-                        let _ = tx.send(Msg::Finished(i, result));
+                        let _ = tx.send(Msg::Finished(run, i, result));
                         ctx.request_repaint();
                     })
                 })
@@ -321,7 +396,7 @@ impl App {
             for h in handles {
                 let _ = h.join();
             }
-            send(Msg::AllDone);
+            send(Msg::AllDone(run));
         });
     }
 
@@ -338,33 +413,23 @@ impl App {
 
     // ------------------------------------------------------------ screenshot worker
 
-    fn pick_video(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Select a video")
-            .add_filter("Videos", screens::VIDEO_EXTS)
-            .add_filter("All files", &["*"])
-            .pick_file()
-        {
-            self.load_video(path, ctx);
-        }
-    }
-
+    /// Open a video; screenshots are taken automatically once it has been read.
     fn load_video(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if self.capturing {
+        if self.capturing || self.uploading {
             return;
         }
         // A different video starts a fresh job: clear the previous upload list.
-        if self.video.as_ref() != Some(&path) && !self.uploading {
+        if self.video.as_ref() != Some(&path) {
             if !self.files.is_empty() {
-                self.clear_files();
                 self.toast("New video — upload list cleared");
             }
-            self.discard_unqueued_shots();
+            self.clear_all();
         }
         self.video = Some(path.clone());
         self.video_info = None;
         self.slots.clear();
         self.shots_dir = None;
+        self.auto_capture = true;
         let tools = match screens::find_tools(&self.settings.screens) {
             Ok(t) => t,
             Err(e) => {
@@ -408,6 +473,9 @@ impl App {
 
         self.shot_gen += 1;
         let gen = self.shot_gen;
+        // Retake replaces the previous frames of this video.
+        let old = std::mem::take(&mut self.frames);
+        self.files.retain(|f| !old.contains(&f.path));
         self.discard_unqueued_shots();
         self.slots = times.iter().map(|t| ShotSlot::Pending(*t)).collect();
         self.capturing = true;
@@ -438,28 +506,18 @@ impl App {
         }
     }
 
-    fn selected_shots(&self) -> Vec<PathBuf> {
-        self.slots
-            .iter()
-            .filter_map(|s| match s {
-                ShotSlot::Done { shot, selected: true, .. } => Some(shot.path.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
     // ------------------------------------------------------------ messages
 
     fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Status(s) => self.status = s,
-                Msg::Started(i) => {
+                Msg::Status(run, s) if run == self.upload_run => self.status = s,
+                Msg::Started(run, i) if run == self.upload_run => {
                     if let Some(f) = self.files.get_mut(i) {
                         f.status = FileStatus::Uploading;
                     }
                 }
-                Msg::Finished(i, r) => {
+                Msg::Finished(run, i, r) if run == self.upload_run => {
                     if let Some(f) = self.files.get_mut(i) {
                         f.status = match r {
                             Ok(o) => FileStatus::Done(o),
@@ -467,28 +525,28 @@ impl App {
                         };
                     }
                 }
-                Msg::AllDone => {
+                Msg::AllDone(run) if run == self.upload_run => {
                     self.uploading = false;
+                    self.cancel = None;
                     self.elapsed = self.started.map(|s| s.elapsed());
                     let ok = self.files.iter().filter(|f| matches!(f.status, FileStatus::Done(_))).count();
                     let failed = self.files.iter().filter(|f| matches!(f.status, FileStatus::Failed(_))).count();
                     self.status = format!("{ok} uploaded, {failed} failed");
-                    let uploaded: Vec<PathBuf> =
-                        self.files.iter().filter(|f| matches!(f.status, FileStatus::Done(_))).map(|f| f.path.clone()).collect();
-                    for p in uploaded {
-                        self.delete_temp_shot(&p);
-                    }
+                    // Files stay in the list (so they can be uploaded to another host);
+                    // temp screenshots are deleted on Clear all, a new video or exit.
                     let (_, bbcode) = self.outputs();
                     if self.settings.auto_copy && !bbcode.is_empty() {
                         self.copy(ctx, bbcode, "BBCode");
                     }
                 }
-                Msg::Fatal(e) => {
+                Msg::Fatal(run, e) if run == self.upload_run => {
                     self.uploading = false;
+                    self.cancel = None;
                     self.elapsed = None;
                     self.status = e.clone();
                     self.toast(e);
                 }
+                Msg::Status(..) | Msg::Started(..) | Msg::Finished(..) | Msg::AllDone(_) | Msg::Fatal(..) => {}
                 Msg::Test(id, r) => self.tests[Self::host_index(id)] = Some(TestState::Done(r)),
                 Msg::Probed(path, r) => {
                     if self.video.as_ref() == Some(&path) {
@@ -522,7 +580,11 @@ impl App {
                             if screens::is_temp_capture(&shot.path) {
                                 self.temp_shots.insert(shot.path.clone());
                             }
-                            ShotSlot::Done { shot, texture, selected: true }
+                            // Every new frame goes straight into the upload list.
+                            self.frames.insert(shot.path.clone());
+                            self.push_file(shot.path.clone());
+                            self.sort_frames();
+                            ShotSlot::Done { shot, texture }
                         }
                         Err(e) => ShotSlot::Failed(t, e),
                     };
@@ -558,7 +620,6 @@ impl App {
         });
         ui.add_space(26.0);
         nav_item(ui, &mut self.page, Page::Upload, "⬆", "Upload");
-        nav_item(ui, &mut self.page, Page::Screens, "🎞", "Screenshots");
         nav_item(ui, &mut self.page, Page::Settings, "⚙", "Settings");
 
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -631,7 +692,7 @@ impl App {
     }
 
     fn upload_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        theme::page_header(ui, "Upload images", "Choose a host, add images and get direct links + forum BBCode.");
+        theme::page_header(ui, "Upload", "Add images, or a video to turn into screenshots, then upload and copy the BBCode.");
 
         let target = self.settings.target();
         let ready = self.settings.target_ready(target);
@@ -656,23 +717,30 @@ impl App {
         });
         ui.add_space(12.0);
 
+        // Files: images from the PC and/or a video that becomes screenshots.
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Images  ({})", self.files.len())).size(16.0).strong());
+                ui.label(RichText::new(format!("Files  ({})", self.files.len())).size(16.0).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(!self.uploading && !self.files.is_empty(), egui::Button::new("Clear all")).clicked() {
-                        self.clear_files();
+                    let busy = self.uploading || self.capturing;
+                    let has_any = !self.files.is_empty() || self.video.is_some();
+                    if ui.add_enabled(!busy && has_any, egui::Button::new("Clear all")).clicked() {
+                        self.clear_all();
                     }
-                    if ui.add_enabled(!self.uploading, egui::Button::new("+ Add images…")).clicked() {
-                        self.pick_files();
+                    if ui.add_enabled(!busy, egui::Button::new("+ Add images or video…")).clicked() {
+                        self.pick_files(ctx);
                     }
                 });
             });
             ui.add_space(4.0);
 
+            if self.video.is_some() {
+                self.video_section(ui, ctx);
+                ui.add_space(8.0);
+            }
             if self.files.is_empty() {
-                if drop_zone(ui, "⬆", "Drop images here or click to browse  ·  or take screenshots from a video") {
-                    self.pick_files();
+                if self.video.is_none() && drop_zone(ui, "⬆", "Drop images or a video here, or click to browse") {
+                    self.pick_files(ctx);
                 }
             } else {
                 let mut remove = None;
@@ -682,7 +750,10 @@ impl App {
                 });
                 if let Some(i) = remove {
                     let f = self.files.remove(i);
-                    self.delete_temp_shot(&f.path);
+                    // Frames of the open video stay on disk (they can be re-selected above).
+                    if !self.frames.contains(&f.path) {
+                        self.delete_temp_shot(&f.path);
+                    }
                 }
                 if let Some(link) = copy_link {
                     self.copy(ctx, link, "Link");
@@ -694,18 +765,36 @@ impl App {
         let total = self.files.len();
         let processed = self.files.iter().filter(|f| matches!(f.status, FileStatus::Done(_) | FileStatus::Failed(_))).count();
         let pending = self.files.iter().filter(|f| !matches!(f.status, FileStatus::Done(_))).count();
+        let all_done = total > 0 && pending == 0;
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                let label = if self.uploading {
-                    "Uploading…".to_string()
-                } else if processed > 0 && pending > 0 {
-                    format!("Retry {pending} failed")
+                if self.uploading {
+                    ui.add_enabled(false, theme::primary_button("Uploading…"));
+                    let cancel = egui::Button::new(RichText::new("Cancel").size(15.0).color(DANGER))
+                        .min_size(Vec2::new(96.0, 40.0))
+                        .rounding(8.0);
+                    if ui.add(cancel).on_hover_text("Stop uploading the remaining files").clicked() {
+                        self.cancel_upload();
+                    }
                 } else {
-                    "Start upload".to_string()
-                };
-                let can = !self.uploading && pending > 0 && ready.is_ok();
-                if ui.add_enabled(can, theme::primary_button(&label)).clicked() {
-                    self.start_upload(ctx);
+                    let (label, again) = if all_done {
+                        (format!("Upload again to {}", target.label()), true)
+                    } else if processed > 0 && pending > 0 {
+                        (format!("Retry {pending} failed"), false)
+                    } else {
+                        ("Start upload".to_string(), false)
+                    };
+                    let can = total > 0 && !self.capturing && ready.is_ok();
+                    let resp = ui.add_enabled(can, theme::primary_button(&label));
+                    let resp = if again { resp.on_hover_text("Upload the same files again, e.g. after picking another host") } else { resp };
+                    if resp.clicked() {
+                        if again {
+                            for f in &mut self.files {
+                                f.status = FileStatus::Pending;
+                            }
+                        }
+                        self.start_upload(ctx);
+                    }
                 }
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
@@ -751,80 +840,71 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ screenshots page
-
-    fn screens_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        theme::page_header(
-            ui,
-            "Screenshots",
-            "Evenly spaced frames across the video. HDR is tone-mapped and blank frames are retaken automatically.",
-        );
-
-        theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Video").size(16.0).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(!self.capturing, egui::Button::new("🎞 Choose video…")).clicked() {
-                        self.pick_video(ctx);
-                    }
-                    if let Some(dir) = &self.shots_dir {
-                        if ui.button("Open folder").clicked() {
-                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
-                        }
-                    }
-                });
-            });
-            match &self.video {
-                None => {
-                    if drop_zone(ui, "🎞", "Drop a video here or click to browse  ·  any format: MKV, MP4, M2TS, .264, .hevc…") {
-                        self.pick_video(ctx);
-                    }
-                }
-                Some(path) => {
-                    ui.label(RichText::new(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).color(TEXT))
-                        .on_hover_text(path.display().to_string());
-                    if self.probing {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
-                            ui.label(RichText::new("Reading video info…").color(MUTED));
-                        });
-                    }
-                    match &self.video_info {
-                        Some(Ok(info)) => {
-                            ui.horizontal_wrapped(|ui| {
-                                theme::pill(ui, &format!("{}×{}", info.width, info.height), TEXT);
-                                theme::pill(ui, info.hdr_label(), if info.hdr { WARN } else { MUTED });
-                                theme::pill(ui, &info.codec.to_uppercase(), MUTED);
-                                theme::pill(ui, &format!("{:.3} fps", info.fps), MUTED);
-                                theme::pill(ui, &screens::fmt_time(info.duration), MUTED);
-                                if info.raw {
-                                    theme::pill(ui, "Raw stream", MUTED);
-                                }
-                                if info.sar.0 != info.sar.1 {
-                                    theme::pill(ui, &format!("SAR {}:{}", info.sar.0, info.sar.1), MUTED);
-                                }
-                            });
-                        }
-                        Some(Err(e)) => {
-                            ui.label(RichText::new(format!("✖ {e}")).color(DANGER));
-                        }
-                        None => {}
-                    }
-                }
-            }
-        });
-        ui.add_space(12.0);
-
+    /// The open video inside the Files card: info, screenshot options and the frames.
+    /// Clicking a frame adds it to / removes it from the upload list.
+    fn video_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let Some(path) = self.video.clone() else { return };
         let info = self.video_info.as_ref().and_then(|r| r.as_ref().ok()).cloned();
-        // One compact row: count, options, action button on the right.
+        let queued: HashSet<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
+        let mut remove_video = false;
+        let mut retake = false;
+        let mut toggle: Option<PathBuf> = None;
         egui::Frame::none()
-            .fill(CARD)
+            .fill(theme::INPUT)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .rounding(12.0)
-            .inner_margin(Margin::symmetric(16.0, 10.0))
+            .rounding(10.0)
+            .inner_margin(Margin::same(12.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let row = Vec2::new(ui.available_width(), 38.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("🎞").color(ACCENT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let busy = self.capturing || self.uploading;
+                        if ui.add_enabled(!busy, egui::Button::new("✖").small()).on_hover_text("Remove this video and its screenshots").clicked() {
+                            remove_video = true;
+                        }
+                        if let Some(dir) = &self.shots_dir {
+                            if ui.small_button("Open folder").clicked() {
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            ui.add(egui::Label::new(RichText::new(name).color(TEXT)).truncate())
+                                .on_hover_text(path.display().to_string());
+                        });
+                    });
+                });
+                if self.probing {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                        ui.label(RichText::new("Reading video info…").color(MUTED));
+                    });
+                }
+                match &self.video_info {
+                    Some(Ok(info)) => {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::pill(ui, &format!("{}×{}", info.width, info.height), TEXT);
+                            theme::pill(ui, info.hdr_label(), if info.hdr { WARN } else { MUTED });
+                            theme::pill(ui, &info.codec.to_uppercase(), MUTED);
+                            theme::pill(ui, &format!("{:.3} fps", info.fps), MUTED);
+                            theme::pill(ui, &screens::fmt_time(info.duration), MUTED);
+                            if info.raw {
+                                theme::pill(ui, "Raw stream", MUTED);
+                            }
+                            if info.sar.0 != info.sar.1 {
+                                theme::pill(ui, &format!("SAR {}:{}", info.sar.0, info.sar.1), MUTED);
+                            }
+                        });
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("✖ {e}")).color(DANGER));
+                    }
+                    None => {}
+                }
+
+                ui.add_space(4.0);
+                let row = Vec2::new(ui.available_width(), 36.0);
                 ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
                     ui.label("Screenshots");
                     stepper(ui, &mut self.settings.screens.count, 1, 30);
@@ -834,71 +914,62 @@ impl App {
                         .on_disabled_hover_text("Only used for HDR (PQ / HLG) videos");
                     ui.checkbox(&mut self.settings.screens.overlay, "Frame number");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can = info.is_some() && !self.capturing && !self.probing;
-                        let label = if self.capturing { "Capturing…" } else { "Take screenshots" };
-                        if ui.add_enabled(can, theme::primary_button(label).min_size(Vec2::new(150.0, 34.0))).clicked() {
-                            self.start_capture(ctx);
+                        let can = info.is_some() && !self.capturing && !self.probing && !self.uploading;
+                        let label = if self.capturing {
+                            "Capturing…"
+                        } else if self.slots.is_empty() {
+                            "Take screenshots"
+                        } else {
+                            "Retake"
+                        };
+                        if ui.add_enabled(can, theme::primary_button(label).min_size(Vec2::new(140.0, 32.0))).clicked() {
+                            retake = true;
                         }
                     });
                 });
+
                 if !self.slots.is_empty() {
                     let done = self.slots.iter().filter(|s| matches!(s, ShotSlot::Done { .. } | ShotSlot::Failed(..))).count();
+                    if self.capturing {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{done}/{}", self.slots.len())).size(12.0).color(MUTED));
+                            ui.add(egui::ProgressBar::new(done as f32 / self.slots.len() as f32).desired_height(6.0));
+                        });
+                    } else {
+                        ui.label(RichText::new("Click a frame to include or exclude it from the upload.").size(12.0).color(MUTED));
+                    }
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{done}/{}", self.slots.len())).size(12.0).color(MUTED));
-                        ui.add(egui::ProgressBar::new(done as f32 / self.slots.len() as f32).desired_height(6.0));
-                    });
+                    let gap = 10.0;
+                    let cols = ((ui.available_width() + gap) / (200.0 + gap)).floor().max(1.0) as usize;
+                    let tile_w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
+                    for row in self.slots.chunks(cols) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+                            for slot in row {
+                                let selected = matches!(slot, ShotSlot::Done { shot, .. } if queued.contains(&shot.path));
+                                if shot_tile(ui, slot, tile_w, selected, !self.uploading) {
+                                    if let ShotSlot::Done { shot, .. } = slot {
+                                        toggle = Some(shot.path.clone());
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(gap - 8.0);
+                    }
                 }
             });
 
-        if self.slots.is_empty() {
-            return;
-        }
-        ui.add_space(12.0);
-        let selected = self.selected_shots();
-        let mut send = false;
-        let mut select_all = None;
-        theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Captured frames").size(16.0).strong());
-                ui.add_space(8.0);
-                if ui.small_button("Select all").clicked() {
-                    select_all = Some(true);
-                }
-                if ui.small_button("None").clicked() {
-                    select_all = Some(false);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = format!("Add {} to upload", selected.len());
-                    if ui.add_enabled(!selected.is_empty() && !self.capturing, theme::primary_button(&label)).clicked() {
-                        send = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            let gap = 12.0;
-            let cols = ((ui.available_width() + gap) / (236.0 + gap)).floor().max(1.0) as usize;
-            let tile_w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-            for row in self.slots.chunks_mut(cols) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
-                    for slot in row {
-                        shot_tile(ui, slot, tile_w);
-                    }
-                });
-                ui.add_space(gap - 8.0);
+        if remove_video {
+            self.remove_video();
+        } else if retake {
+            self.start_capture(ctx);
+        } else if let Some(p) = toggle {
+            if let Some(i) = self.files.iter().position(|f| f.path == p) {
+                self.files.remove(i);
+            } else {
+                self.push_file(p);
+                self.sort_frames();
             }
-        });
-        if let Some(v) = select_all {
-            for s in &mut self.slots {
-                if let ShotSlot::Done { selected, .. } = s {
-                    *selected = v;
-                }
-            }
-        }
-        if send {
-            self.add_files(selected);
-            self.page = Page::Upload;
         }
     }
 
@@ -1124,6 +1195,21 @@ impl App {
             }
             if id == HostId::Lostimg && auth == AuthMethod::ApiKey {
                 ui.label(RichText::new("If left empty, the LOSTIMG_API_KEY environment variable is used.").size(12.0).color(MUTED));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Auto-delete images");
+                    let exp = &mut self.settings.host_mut(id).expiration;
+                    let current = crate::config::LOSTIMG_EXPIRATIONS
+                        .iter()
+                        .find(|(v, _)| *v == exp.as_str())
+                        .map(|(_, l)| *l)
+                        .unwrap_or("Never");
+                    egui::ComboBox::from_id_salt("lostimg_exp").selected_text(current).show_ui(ui, |ui| {
+                        for (value, label) in crate::config::LOSTIMG_EXPIRATIONS {
+                            ui.selectable_value(exp, value.to_string(), *label);
+                        }
+                    });
+                });
             }
 
             ui.add_space(8.0);
@@ -1171,19 +1257,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages(ctx);
 
-        // Drag & drop: videos → Screenshots, images → Upload
+        // Drag & drop: images go to the list, a video is turned into screenshots.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
-            // Anything that isn't an image is treated as a video (ffprobe decides).
-            let (images, videos): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| hosts::is_supported_image(p));
-            if let Some(v) = videos.into_iter().next() {
-                if !self.capturing {
-                    self.load_video(v, ctx);
-                    self.page = Page::Screens;
-                }
-            } else if !images.is_empty() && !self.uploading {
-                self.add_files(images);
-                self.page = Page::Upload;
+            if self.uploading || self.capturing {
+                self.toast("Wait for the current upload / capture to finish");
+            } else {
+                self.add_paths(dropped, ctx);
             }
         }
 
@@ -1200,7 +1280,6 @@ impl eframe::App for App {
                     ui.set_max_width(ui.available_width().min(1000.0));
                     match self.page {
                         Page::Upload => self.upload_page(ui, ctx),
-                        Page::Screens => self.screens_page(ui, ctx),
                         Page::Settings => self.settings_page(ui, ctx),
                     }
                 });
@@ -1398,11 +1477,12 @@ fn path_field(ui: &mut Ui, value: &mut String, detected: Option<&Path>, folder: 
     });
 }
 
-fn shot_tile(ui: &mut Ui, slot: &mut ShotSlot, w: f32) {
-    let selected_now = matches!(slot, ShotSlot::Done { selected: true, .. });
+/// One captured frame. `selected` = it is in the upload list. Returns true when clicked.
+fn shot_tile(ui: &mut Ui, slot: &ShotSlot, w: f32, selected: bool, clickable: bool) -> bool {
+    let mut clicked = false;
     egui::Frame::none()
-        .fill(theme::INPUT)
-        .stroke(Stroke::new(1.0_f32, if selected_now { ACCENT } else { BORDER }))
+        .fill(if selected { CARD } else { theme::BG })
+        .stroke(Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, if selected { ACCENT } else { BORDER }))
         .rounding(10.0)
         .inner_margin(Margin::same(8.0))
         .show(ui, |ui| ui.vertical(|ui| {
@@ -1427,7 +1507,8 @@ fn shot_tile(ui: &mut Ui, slot: &mut ShotSlot, w: f32) {
                     ui.label(RichText::new(screens::fmt_time(*t)).size(12.0).color(MUTED));
                     ui.label(RichText::new(e.chars().take(80).collect::<String>()).size(11.5).color(DANGER)).on_hover_text(e.as_str());
                 }
-                ShotSlot::Done { shot, texture, selected } => {
+                ShotSlot::Done { shot, texture } => {
+                    let sense = if clickable { Sense::click() } else { Sense::hover() };
                     let resp = match texture {
                         Some(tex) => {
                             let size = tex.size_vec2();
@@ -1436,16 +1517,21 @@ fn shot_tile(ui: &mut Ui, slot: &mut ShotSlot, w: f32) {
                                 egui::Image::from_texture(egui::load::SizedTexture::from_handle(tex))
                                     .fit_to_exact_size(Vec2::new(img_w, h))
                                     .rounding(6.0)
-                                    .sense(Sense::click()),
+                                    .tint(if selected { Color32::WHITE } else { Color32::from_gray(110) })
+                                    .sense(sense),
                             )
                         }
-                        None => ui.allocate_exact_size(Vec2::new(img_w, img_h), Sense::click()).1,
+                        None => ui.allocate_exact_size(Vec2::new(img_w, img_h), sense).1,
                     };
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to (de)select").clicked() {
-                        *selected = !*selected;
+                    let hint = if selected { "In the upload list — click to leave it out" } else { "Left out — click to add it to the upload" };
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                        clicked = true;
                     }
                     ui.horizontal(|ui| {
-                        ui.checkbox(selected, RichText::new(screens::fmt_time(shot.time)).color(TEXT));
+                        let mut checked = selected;
+                        if ui.add_enabled(clickable, egui::Checkbox::new(&mut checked, RichText::new(screens::fmt_time(shot.time)).color(TEXT))).changed() {
+                            clicked = true;
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(fmt_size(shot.size)).size(11.5).color(MUTED));
                         });
@@ -1467,6 +1553,7 @@ fn shot_tile(ui: &mut Ui, slot: &mut ShotSlot, w: f32) {
                 }
             }
         }));
+    clicked
 }
 
 /// File list in two columns: full names on the left (horizontal scroll bar when they

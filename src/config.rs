@@ -130,8 +130,9 @@ hosts! {
     Catbox => HostInfo { key_label: "Userhash", max_bytes: Some(200 * MB),
         ..host("catbox", "Catbox", "https://catbox.moe",
             "Anonymous file host (200 MB). Add your userhash to keep uploads tied to your account.", &[ANON, KEY]) },
-    Lostimg => host("lostimg", "Lostimg", "https://lostimg.cc",
-        "Full-size originals with a personal API key (Lostimg → Settings). Falls back to the LOSTIMG_API_KEY env var.", &[KEY]),
+    Lostimg => HostInfo { max_bytes: Some(20 * MB),
+        ..host("lostimg", "Lostimg", "https://lostimg.cc",
+            "Full-size originals with a personal API key (Lostimg → Settings). JPEG, PNG, GIF, WebP up to 20 MB. No host thumbnails — use Custom size for one.", &[KEY]) },
     ImgBB => HostInfo { max_bytes: Some(32 * MB), thumbs: CHEVERETO_THUMBS,
         ..host("imgbb", "ImgBB", "https://imgbb.com", "Free API key from api.imgbb.com. Up to 32 MB per image.", &[KEY]) },
     PtpImg => host("ptpimg", "PTPimg", "https://ptpimg.me", "PTP's image host. API key from your ptpimg account page.", &[KEY]),
@@ -193,7 +194,21 @@ pub struct HostSettings {
     pub custom_thumb: bool,
     /// Chosen thumbnail source; `None` = host default (or Custom if `custom_thumb`).
     pub thumb_mode: Option<ThumbMode>,
+    /// Lostimg auto-delete: never, 1h, 1d, 7d, 30d, 90d, 6m, 1y.
+    pub expiration: String,
 }
+
+/// Lostimg `expiration` values and their labels.
+pub const LOSTIMG_EXPIRATIONS: &[(&str, &str)] = &[
+    ("never", "Never"),
+    ("1h", "1 hour"),
+    ("1d", "1 day"),
+    ("7d", "7 days"),
+    ("30d", "30 days"),
+    ("90d", "90 days"),
+    ("6m", "6 months"),
+    ("1y", "1 year"),
+];
 
 impl Default for HostSettings {
     fn default() -> Self {
@@ -207,6 +222,7 @@ impl Default for HostSettings {
             thumbnail_size: 350,
             custom_thumb: false,
             thumb_mode: None,
+            expiration: "never".into(),
         }
     }
 }

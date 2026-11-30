@@ -6,39 +6,39 @@
 
 <p align="center">
   <b>Take screenshots from any video and post them anywhere.</b><br>
-  A fast, dark-themed Windows desktop app that grabs evenly spaced frames from a video,<br>
-  uploads them to one of 22 image hosts and hands you ready-to-paste forum BBCode.
+  A fast, dark-themed Windows desktop app: drop in images or a video, get evenly spaced<br>
+  screenshots, upload to one of 22 image hosts and paste ready-made forum BBCode.
 </p>
 
 <p align="center">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-egui-8b5cf6?logo=rust&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-6d28d9">
   <img alt="Hosts" src="https://img.shields.io/badge/image%20hosts-22-a78bfa">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.6.0-4c1d95">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-4c1d95">
 </p>
 
 ---
 
 <p align="center">
-  <img src="docs/screenshots.png" width="860" alt="Screenshots page: video info, capture options and captured frames">
+  <img src="docs/screenshots.png" width="860" alt="Screenly upload page with a video turned into screenshots">
 </p>
 
 ## Download
 
-Grab **`Screenly-v0.6.0-windows-x64.exe`** from the
+Grab **`Screenly-v1.0.0-windows-x64.exe`** from the
 [latest release](https://github.com/aegon0x/screenly/releases/latest) – a single portable exe,
 no installer, no extra DLLs. For screenshots also install FFmpeg: `winget install Gyan.FFmpeg`.
 
-## Why Screenly?
+## How it works
 
-Posting a release usually means: open the video in a player, hunt for good frames, save them,
-open an image host, upload one by one, then glue the BBCode together. Screenly does all of it
-in one window:
+Everything happens on one page:
 
-1. **Drop a video** – any format, from MKV/MP4/M2TS to raw `.264` / `.hevc` streams.
-2. **Take screenshots** – evenly spaced across the runtime, HDR tone-mapped, blank frames retaken.
-3. **Upload** – to the host you picked, several files in parallel.
-4. **Paste** – the BBCode is already on your clipboard.
+1. **Add files** – images from your PC, **or a video**. Drag & drop or *Add images or video…*.
+2. **A video becomes screenshots automatically** – evenly spaced, HDR tone-mapped, blank frames
+   retaken – and the frames land straight in the upload list. Click a frame to leave it out.
+3. **Upload** to the host you picked, several files in parallel. *Cancel* any time.
+4. **Paste** – the BBCode is already on your clipboard. Want the same files on another host?
+   Pick it and press **Upload again** – no need to add anything twice.
 
 ## Features
 
@@ -48,11 +48,11 @@ in one window:
 - **Black / blank frames are retaken** automatically (+5 s, +10 s, −10 s, +100 s, −100 s),
   and so are frames bigger than the selected host's size limit.
 - **Anamorphic** sources are scaled to the right shape; optional **frame-number overlay**.
-- Works with **any video ffmpeg can read** – including raw elementary streams
-  (`.264`, `.h264`, `.265`, `.hevc`, `.vc1`…) that have no index or duration.
+- Works with **any video ffmpeg can read** – MKV, MP4, M2TS, AVI… and raw elementary
+  streams (`.264`, `.265`, `.hevc`, `.vc1`…) that have no index or duration.
 - Files are named after the video and the frame time:
   `Movie.Name.2026.1080p.WEB-DL.mkv,02_06_34.png`
-- Thumbnail gallery – pick the frames you like and send them to Upload in one click.
+- *Retake* for a fresh set; click thumbnails to include or exclude frames.
 
 ### ⬆ Upload & BBCode
 - **22 image hosts** with the right sign-in method for each (see below).
@@ -60,17 +60,15 @@ in one window:
   the full image, or a **custom size** that Screenly resizes and uploads for you.
 - BBCode styles: *thumbnail → full image*, *thumbnail → viewer page* or *full image only*.
 - **Wide thumbnails (> 350 px) automatically go one per line.**
-- Parallel uploads, per-file progress, *Copy link* per image, retry for failed files.
+- Parallel uploads, per-file progress, *Copy link* per image, *Retry failed*, **Cancel**,
+  and **Upload again** to another host without re-adding files.
 - Long file names scroll instead of overlapping the controls.
-
-<p align="center">
-  <img src="docs/upload.png" width="860" alt="Upload page with host picker and file list">
-</p>
 
 ### ⚙ Settings
 - Searchable host list with a live **Ready / Setup** badge for every host.
 - **Login, API-key or anonymous** methods – only the ones a host really supports are enabled.
 - **Test connection** button for every host.
+- Lostimg: optional **auto-delete** (1 hour … 1 year) and automatic retry on rate limits.
 - ffmpeg / ffprobe auto-detected (or set your own paths), output folder, PNG compression,
   tone-map algorithm and parallel captures.
 
@@ -89,14 +87,8 @@ in one window:
 
 Plus a combined **Pixhost + Lostimg** mode: thumbnail on Pixhost, full-size original on Lostimg.
 
-## Getting started
+## Build from source
 
-### Requirements
-- Windows 10 / 11
-- [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) for screenshots – `winget install Gyan.FFmpeg`
-  (Screenly finds it automatically, also when it isn't on `PATH`).
-
-### Build from source
 Screenly is written in Rust with [egui](https://github.com/emilk/egui).
 
 ```powershell
@@ -114,10 +106,9 @@ The MSVC toolchain works too: `cargo build --release`.
 
 ### Command line
 ```text
-screenly.exe movie.mkv              open the video on the Screenshots page
-screenly.exe --capture movie.mkv    …and start taking screenshots right away
-screenly.exe a.png b.jpg            add images to the upload list
-screenly.exe --settings             open Settings
+screenly.exe movie.mkv         open the video and take screenshots
+screenly.exe a.png b.jpg       add images to the upload list
+screenly.exe --settings        open Settings
 ```
 Handy for Explorer's *Open with* / *Send to* menus.
 
@@ -126,19 +117,13 @@ Handy for Explorer's *Open with* / *Send to* menus.
 | What | Where |
 |---|---|
 | Settings, logins, API keys | `%APPDATA%\Screenly\config\settings.json` (plain JSON, only on your PC) |
-| Screenshots | `%TEMP%\Screenly\<video name>\` – temporary, cleaned up automatically (below) – or a folder you choose in Settings (kept) |
+| Screenshots | `%TEMP%\Screenly\<video name>\` – temporary (below) – or a folder you choose in Settings (kept) |
 
-**Temporary screenshots never pile up.** ffmpeg needs a real file to write each frame to,
-so captures land in `%TEMP%\Screenly` and are deleted:
-
-- right after they upload successfully,
-- when you remove them from the list, *Clear all*, or open another video,
-- when you retake screenshots (frames you didn't send to Upload),
-- when you close the app – including captures that were still running,
-- and at the next start if the app ever crashed.
-
-Failed uploads keep their file until one of the above, so *Retry failed* still works.
-Screenshots saved to your own output folder are never deleted.
+**Temporary screenshots never pile up.** ffmpeg needs a real file to write each frame to, so
+captures land in `%TEMP%\Screenly`. They stay while they're in your list – so you can upload
+them to another host – and are deleted when you *Clear all*, remove the video, open another
+video, retake, or close the app (including captures still running). Leftovers from a crash are
+removed at the next start. Screenshots saved to your own output folder are never deleted.
 
 Set the `SCREENLY_SETTINGS` environment variable to use a different settings file
 (portable setup or separate profiles).
@@ -155,7 +140,7 @@ cargo test --release -- --ignored      # + real ffmpeg captures and a live Imgbo
 ```text
 src/
   main.rs      window setup and icon
-  app.rs       UI: Upload, Screenshots and Settings pages
+  app.rs       UI: Upload page (images + video screenshots) and Settings
   hosts.rs     image host clients and BBCode
   screens.rs   ffprobe/ffmpeg screenshot engine
   config.rs    hosts, auth methods and saved settings

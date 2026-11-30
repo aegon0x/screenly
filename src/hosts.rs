@@ -274,7 +274,7 @@ impl Uploader {
                 imgbox_upload(c, path, t, thumb)
             }
             HostId::Pixhost => pixhost_upload(c, path, thumb),
-            HostId::Lostimg => lostimg_upload(c, path, &key),
+            HostId::Lostimg => lostimg_upload(c, path, &key, &st.host(host).expiration),
             HostId::Catbox => catbox_upload(c, path, &key),
             HostId::ImgBB => imgbb_style(c, path, "https://api.imgbb.com/1/upload", &key, "ImgBB"),
             HostId::Dalexni => imgbb_style(c, path, "https://dalexni.com/1/upload", &key, "Dalexni"),
@@ -574,10 +574,41 @@ fn pixhost_cc_to_to(content: &str) -> Result<String, String> {
 
 // ================================================================= Lostimg / Catbox / PTPimg
 
-fn lostimg_upload(client: &Client, path: &Path, key: &str) -> Result<Uploaded, String> {
-    let form = multipart::Form::new().part("file[]", file_part(path)?);
-    let req = client.post("https://lostimg.cc/api/v1/images").header("Accept", "application/json").bearer_auth(key).multipart(form);
-    let (status, body) = send(req, "Lostimg")?;
+/// Lostimg API: multipart `file[]`, optional `expiration`; rate limited (HTTP 429 with
+/// Retry-After), so wait and retry a couple of times before giving up.
+fn lostimg_upload(client: &Client, path: &Path, key: &str, expiration: &str) -> Result<Uploaded, String> {
+    let mut attempt = 0;
+    let (status, body) = loop {
+        let mut form = multipart::Form::new().part("file[]", file_part(path)?);
+        if !expiration.is_empty() && expiration != "never" {
+            form = form.text("expiration", expiration.to_string());
+        }
+        let resp = client
+            .post("https://lostimg.cc/api/v1/images")
+            .header("Accept", "application/json")
+            .bearer_auth(key)
+            .multipart(form)
+            .send()
+            .map_err(|e| format!("Lostimg request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 429 && attempt < 2 {
+            let wait = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(10)
+                .clamp(1, 60);
+            attempt += 1;
+            std::thread::sleep(Duration::from_secs(wait));
+            continue;
+        }
+        let body = resp.text().map_err(|e| format!("Lostimg response unreadable: {e}"))?;
+        break (status, body);
+    };
+    if status == 429 {
+        return Err("Lostimg rate limit reached — try again in a minute".into());
+    }
     let v = ok_json(status, &body, "Lostimg")?;
     if let Some(url) = s(&v, &["url"]) {
         return Ok(Uploaded::same(url));

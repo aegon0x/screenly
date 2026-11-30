@@ -168,7 +168,7 @@ pub fn make_thumbnail(path: &Path, width: u32) -> Result<std::path::PathBuf, Str
     let img = if img.width() > width { img.resize(width, u32::MAX, image::imageops::FilterType::Lanczos3) } else { img };
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("imghostx-thumbs-{}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("screenly-thumbs-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("{stem}_thumb.jpg"));
     let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
@@ -715,7 +715,7 @@ fn zipline_upload(client: &Client, path: &Path, url: &str, key: &str, host: &str
 }
 
 fn sharex_upload(client: &Client, path: &Path, url: &str, key: &str) -> Result<Uploaded, String> {
-    let form = multipart::Form::new().text("title", "ImgHostX screenshot").part("file", file_part(path)?);
+    let form = multipart::Form::new().text("title", "Screenly screenshot").part("file", file_part(path)?);
     let (status, body) = send(client.post(url).header("Authorization", key).multipart(form), "ShareX")?;
     let v = ok_json(status, &body, "ShareX")?;
     let link = s(&v, &["data", "link"]).or_else(|| s(&v, &["link"])).or_else(|| s(&v, &["url"]));
@@ -729,7 +729,7 @@ fn sharex_upload(client: &Client, path: &Path, url: &str, key: &str) -> Result<U
 }
 
 fn hdb_upload(client: &Client, path: &Path, user: &str, passkey: &str) -> Result<Uploaded, String> {
-    let gallery = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "ImgHostX".into());
+    let gallery = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| crate::config::APP_NAME.into());
     let form = multipart::Form::new()
         .text("username", user.to_string())
         .text("passkey", passkey.to_string())
@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn thumbnail_resized_never_upscaled() {
-        let dir = std::env::temp_dir().join("imghostx-thumb-test");
+        let dir = std::env::temp_dir().join("screenly-thumb-test");
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("big.png");
         image::RgbImage::from_pixel(1000, 500, image::Rgb([200, 50, 50])).save(&src).unwrap();

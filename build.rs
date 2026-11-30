@@ -59,8 +59,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico_path.to_str().unwrap());
-        res.set("FileDescription", "ImgHostX - screenshots and image upload");
-        res.set("ProductName", "ImgHostX");
+        res.set("FileDescription", "Screenly - video screenshots and image hosting");
+        res.set("ProductName", "Screenly");
         res.compile().expect("embed icon (the GNU toolchain needs windres on PATH - use build.ps1)");
     }
 }

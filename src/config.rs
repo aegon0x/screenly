@@ -26,6 +26,9 @@ impl AuthMethod {
     }
 }
 
+/// Display name; also the settings / temp folder name.
+pub const APP_NAME: &str = "Screenly";
+
 /// Where the BBCode thumbnail comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThumbMode {
@@ -373,14 +376,33 @@ impl Default for Settings {
 static FALLBACK_HOST: LazyLock<HostSettings> = LazyLock::new(HostSettings::default);
 
 impl Settings {
+    /// `%APPDATA%\Screenly\config\settings.json`, or the file named by the
+    /// `SCREENLY_SETTINGS` environment variable (portable / separate profiles).
     pub fn path() -> PathBuf {
-        directories::ProjectDirs::from("", "", "ImgHostX")
+        if let Some(p) = std::env::var_os("SCREENLY_SETTINGS").filter(|p| !p.is_empty()) {
+            return PathBuf::from(p);
+        }
+        directories::ProjectDirs::from("", "", APP_NAME)
             .map(|d| d.config_dir().join("settings.json"))
-            .unwrap_or_else(|| PathBuf::from("imghostx-settings.json"))
+            .unwrap_or_else(|| PathBuf::from("screenly-settings.json"))
+    }
+
+    /// Settings saved by the app under its previous name (ImgHostX).
+    fn legacy_path() -> Option<PathBuf> {
+        directories::ProjectDirs::from("", "", "ImgHostX").map(|d| d.config_dir().join("settings.json"))
     }
 
     pub fn load() -> Self {
-        let Some(mut v) = std::fs::read_to_string(Self::path())
+        let path = Self::path();
+        if !path.exists() && std::env::var_os("SCREENLY_SETTINGS").is_none() {
+            if let Some(old) = Self::legacy_path().filter(|p| p.is_file()) {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::copy(old, &path);
+            }
+        }
+        let Some(mut v) = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         else {

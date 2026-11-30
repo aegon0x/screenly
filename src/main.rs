@@ -15,14 +15,14 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: viewport
-            .with_title("ImgHostX")
+            .with_title(config::APP_NAME)
             .with_inner_size([1120.0, 740.0])
             .with_min_inner_size([860.0, 580.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
-        "ImgHostX",
+        config::APP_NAME,
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )

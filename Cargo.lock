@@ -1855,24 +1855,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edcd27d72f2f071c64249075f42e205ff93c9a4c5f6c6da53e79ed9f9832c285"
 
 [[package]]
-name = "imghostx"
-version = "0.4.1"
-dependencies = [
- "base64 0.22.1",
- "directories",
- "eframe",
- "image",
- "regex",
- "reqwest",
- "resvg",
- "rfd",
- "serde",
- "serde_json",
- "url",
- "winresource",
-]
-
-[[package]]
 name = "immutable-chunkmap"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3334,6 +3316,24 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "screenly"
+version = "0.5.0"
+dependencies = [
+ "base64 0.22.1",
+ "directories",
+ "eframe",
+ "image",
+ "regex",
+ "reqwest",
+ "resvg",
+ "rfd",
+ "serde",
+ "serde_json",
+ "url",
+ "winresource",
+]
 
 [[package]]
 name = "sctk-adwaita"

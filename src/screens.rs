@@ -408,11 +408,11 @@ fn thumbnail(path: &Path, width: u32) -> Option<([usize; 2], Vec<u8>)> {
     Some(([small.width() as usize, small.height() as usize], small.into_raw()))
 }
 
-/// `<output dir or %TEMP%\ImgHostX>\<video name>`.
+/// `<output dir or %TEMP%\Screenly>\<video name>`.
 pub fn output_dir(s: &ScreenSettings, video: &Path) -> PathBuf {
     let base = Some(PathBuf::from(s.output_dir.trim()))
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::env::temp_dir().join("ImgHostX"));
+        .unwrap_or_else(|| std::env::temp_dir().join(crate::config::APP_NAME));
     base.join(file_stem(video))
 }
 
@@ -468,7 +468,7 @@ mod tests {
     #[ignore]
     fn end_to_end_capture() {
         let tools = find_tools(&ScreenSettings::default()).expect("ffmpeg/ffprobe");
-        let dir = std::env::temp_dir().join("imghostx-e2e");
+        let dir = std::env::temp_dir().join("screenly-e2e");
         std::fs::create_dir_all(&dir).unwrap();
         let make = |name: &str, extra: &[&str]| {
             let out = dir.join(name);

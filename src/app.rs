@@ -511,7 +511,7 @@ impl App {
             }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("ImgHostX").size(18.0).strong().color(Color32::WHITE));
+                ui.label(RichText::new(crate::config::APP_NAME).size(18.0).strong().color(Color32::WHITE));
                 ui.label(RichText::new("Screens & image upload").size(11.5).color(MUTED));
             });
         });
@@ -957,7 +957,7 @@ impl App {
             ui.end_row();
 
             ui.label("Output folder");
-            let default_dir = std::env::temp_dir().join("ImgHostX");
+            let default_dir = std::env::temp_dir().join(crate::config::APP_NAME);
             path_field(ui, &mut s.output_dir, Some(default_dir.as_path()), true);
             ui.end_row();
 

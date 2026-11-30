@@ -1,4 +1,4 @@
-# Builds ImgHostX with the Rust GNU toolchain.
+# Builds Screenly with the Rust GNU toolchain.
 # The GNU toolchain needs dlltool from MinGW binutils (installed via winget: BrechtSanders.WinLibs.POSIX.UCRT).
 # Usage:  .\build.ps1          -> release build
 #         .\build.ps1 run      -> build and launch

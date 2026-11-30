@@ -23,6 +23,12 @@
   <img src="docs/screenshots.png" width="860" alt="Screenshots page: video info, capture options and captured frames">
 </p>
 
+## Download
+
+Grab **`Screenly-v0.6.0-windows-x64.exe`** from the
+[latest release](https://github.com/aegon0x/screenly/releases/latest) – a single portable exe,
+no installer, no extra DLLs. For screenshots also install FFmpeg: `winget install Gyan.FFmpeg`.
+
 ## Why Screenly?
 
 Posting a release usually means: open the video in a player, hunt for good frames, save them,

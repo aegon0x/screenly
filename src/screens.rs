@@ -382,6 +382,8 @@ pub fn shot_file_name(video: &Path, t: f64) -> String {
 /// Capture at `t` into `dir`, retaking at offsets when the frame looks blank or is over
 /// the host limit; the file is named after the video and the final frame time.
 pub fn shoot(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, dir: &Path, index: usize) -> Result<Shot, String> {
+    // The folder may have been cleaned up in the meantime (cleanup removes empty folders).
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
     let tmp = dir.join(format!(".capture-{}-{index}.png", std::process::id()));
     let shot = shoot_to(o, info, video, t, &tmp);
     let mut shot = match shot {
@@ -627,7 +629,12 @@ mod tests {
             };
             let times = timestamps(3, info.duration, info.fps);
             for (i, t) in times.iter().enumerate() {
-                let shot = shoot(&o, &info, video, *t, &dir, i).unwrap();
+                // Output folder deliberately missing (as after a Retake cleanup): must be recreated.
+                let out_dir = dir.join("missing-output-folder");
+                if i == 0 {
+                    let _ = std::fs::remove_dir_all(&out_dir);
+                }
+                let shot = shoot(&o, &info, video, *t, &out_dir, i).unwrap();
                 assert_eq!(shot.path.file_name().unwrap().to_string_lossy(), shot_file_name(video, shot.time));
                 assert!(shot.size > 0 && shot.thumb.is_some());
                 assert_eq!(shot.tonemapped, info.hdr, "tonemap state for {}", video.display());

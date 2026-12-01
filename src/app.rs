@@ -453,6 +453,12 @@ impl App {
             Ok(t) => t,
             Err(e) => return self.toast(e),
         };
+        // Retake replaces the previous frames of this video. Do this *before* creating the
+        // output folder: deleting the last old frame also removes the (then empty) folder.
+        let old = std::mem::take(&mut self.frames);
+        self.files.retain(|f| !old.contains(&f.path));
+        self.discard_unqueued_shots();
+
         let s = &self.settings.screens;
         let dir = screens::output_dir(s, &video);
         if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -473,10 +479,6 @@ impl App {
 
         self.shot_gen += 1;
         let gen = self.shot_gen;
-        // Retake replaces the previous frames of this video.
-        let old = std::mem::take(&mut self.frames);
-        self.files.retain(|f| !old.contains(&f.path));
-        self.discard_unqueued_shots();
         self.slots = times.iter().map(|t| ShotSlot::Pending(*t)).collect();
         self.capturing = true;
         self.shots_dir = Some(dir.clone());

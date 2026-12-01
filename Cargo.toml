@@ -1,6 +1,6 @@
 [package]
 name = "screenly"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Take screenshots from any video and upload them to 22 image hosts with ready-to-paste forum BBCode"
 

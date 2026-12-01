@@ -14,7 +14,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-egui-8b5cf6?logo=rust&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-6d28d9">
   <img alt="Hosts" src="https://img.shields.io/badge/image%20hosts-22-a78bfa">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-4c1d95">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.1-4c1d95">
 </p>
 
 ---
@@ -25,7 +25,7 @@
 
 ## Download
 
-Grab **`Screenly-v1.0.0-windows-x64.exe`** from the
+Grab **`Screenly-v1.0.1-windows-x64.exe`** from the
 [latest release](https://github.com/aegon0x/screenly/releases/latest) – a single portable exe,
 no installer, no extra DLLs. For screenshots also install FFmpeg: `winget install Gyan.FFmpeg`.
 

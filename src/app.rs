@@ -737,6 +737,16 @@ impl App {
             if self.video.is_some() {
                 self.video_section(ui, ctx);
                 ui.add_space(8.0);
+            } else {
+                // Set the screenshot options before choosing a video.
+                let row = Vec2::new(ui.available_width(), 36.0);
+                ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                    shot_options(ui, &mut self.settings.screens, None);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("used when you add a video").size(12.0).color(MUTED));
+                    });
+                });
+                ui.add_space(4.0);
             }
             if self.files.is_empty() {
                 if self.video.is_none() && drop_zone(ui, "⬆", "Drop images or a video here, or click to browse") {
@@ -906,13 +916,7 @@ impl App {
                 ui.add_space(4.0);
                 let row = Vec2::new(ui.available_width(), 36.0);
                 ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-                    ui.label("Screenshots");
-                    stepper(ui, &mut self.settings.screens.count, 1, 30);
-                    ui.add_space(12.0);
-                    let hdr = info.as_ref().map(|i| i.hdr).unwrap_or(false);
-                    ui.add_enabled(hdr, egui::Checkbox::new(&mut self.settings.screens.tonemap, "Tone-map HDR"))
-                        .on_disabled_hover_text("Only used for HDR (PQ / HLG) videos");
-                    ui.checkbox(&mut self.settings.screens.overlay, "Frame number");
+                    shot_options(ui, &mut self.settings.screens, info.as_ref().map(|i| i.hdr));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let can = info.is_some() && !self.capturing && !self.probing && !self.uploading;
                         let label = if self.capturing {
@@ -1355,6 +1359,19 @@ fn nav_item(ui: &mut Ui, current: &mut Page, page: Page, icon: &str, label: &str
         *current = page;
     }
     ui.add_space(4.0);
+}
+
+/// Screenshot count, HDR tone-mapping and frame-number options.
+/// `hdr`: Some(..) once a video has been read, None before choosing one.
+fn shot_options(ui: &mut Ui, s: &mut crate::config::ScreenSettings, hdr: Option<bool>) {
+    ui.label("Screenshots");
+    stepper(ui, &mut s.count, 1, 30);
+    ui.add_space(12.0);
+    ui.add_enabled(hdr != Some(false), egui::Checkbox::new(&mut s.tonemap, "Tone-map HDR"))
+        .on_hover_text("Convert HDR10 / HLG videos to normal (SDR) colours")
+        .on_disabled_hover_text("This video is SDR — nothing to tone-map");
+    ui.checkbox(&mut s.overlay, "Frame number")
+        .on_hover_text("Print the frame number on each screenshot (used for encode comparisons)");
 }
 
 /// Compact "−  4  +" number stepper (also responds to the mouse wheel).

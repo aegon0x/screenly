@@ -238,7 +238,7 @@ fn filter_quote(s: &str) -> String {
     s.replace('\\', "/").replace(':', "\\:").replace('\'', "")
 }
 
-fn filter_chain(o: &CaptureOpts, info: &VideoInfo, t: f64, tonemap: bool) -> String {
+fn filter_chain(o: &CaptureOpts, info: &VideoInfo, t: f64, tonemap: bool, overlay: bool) -> String {
     let mut f: Vec<String> = Vec::new();
     let (sn, sd) = info.sar;
     let out_h = info.height;
@@ -253,7 +253,7 @@ fn filter_chain(o: &CaptureOpts, info: &VideoInfo, t: f64, tonemap: bool) -> Str
         f.push(format!("tonemap=tonemap={}:desat={}", o.algorithm, o.desat));
         f.push("zscale=transfer=bt709:matrix=bt709:range=tv".into());
     }
-    if o.overlay {
+    if overlay {
         let size = ((out_h as f64 / 1080.0) * 30.0).round().max(14.0) as u32;
         let font = if cfg!(windows) {
             let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
@@ -276,17 +276,25 @@ fn filter_chain(o: &CaptureOpts, info: &VideoInfo, t: f64, tonemap: bool) -> Str
     f.join(",")
 }
 
+/// The most useful line of ffmpeg's error output: skip the generic wrap-up lines
+/// ("Terminating thread…", "Conversion failed!") that only say *that* it failed.
 fn last_line(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("unknown error")
-        .trim()
-        .to_string()
+    let text = String::from_utf8_lossy(stderr);
+    let generic = |l: &str| {
+        let l = l.to_ascii_lowercase();
+        l.contains("terminating thread") || l.contains("conversion failed") || l.contains("error while filtering")
+            || l.contains("nothing was written") || l.contains("error closing") || l.contains("task finished with error")
+    };
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines
+        .iter()
+        .find(|l| !generic(l))
+        .or_else(|| lines.last())
+        .map(|l| l.to_string())
+        .unwrap_or_else(|| "unknown error".into())
 }
 
-fn run_capture(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Path, tonemap: bool) -> Result<(), String> {
+fn run_capture(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Path, tonemap: bool, overlay: bool) -> Result<(), String> {
     let _ = std::fs::remove_file(out);
     let seek = format!("{t:.3}");
     let mut cmd = command(&o.ffmpeg);
@@ -299,7 +307,7 @@ fn run_capture(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Pa
     }
     let child = cmd
         .args(["-map", "0:v:0", "-an", "-sn", "-frames:v", "1"])
-        .args(["-vf", &filter_chain(o, info, t, tonemap)])
+        .args(["-vf", &filter_chain(o, info, t, tonemap, overlay)])
         .args(["-compression_level", &o.compression.to_string(), "-pred", "mixed"])
         .arg(out)
         .stdin(std::process::Stdio::null())
@@ -320,19 +328,38 @@ fn run_capture(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Pa
     }
 }
 
-/// One capture; if tone-mapping fails (e.g. ffmpeg without zscale) retry untonemapped.
-fn capture(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Path) -> Result<(u64, bool), String> {
+/// One capture. Falls back step by step so a frame is always produced when possible:
+/// without the frame-number overlay, then without tone-mapping (e.g. ffmpeg lacking zscale).
+/// Returns (size, tone-mapped, note about a dropped overlay).
+fn capture(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Path) -> Result<(u64, bool, Option<String>), String> {
     let want_tm = o.tonemap && info.hdr;
-    let tonemapped = match run_capture(o, info, video, t, out, want_tm) {
-        Ok(()) => want_tm,
-        Err(e) if want_tm => {
-            run_capture(o, info, video, t, out, false).map_err(|e2| format!("{e2} (tone-mapped attempt: {e})"))?;
-            false
+    let mut note = None;
+    let mut attempts: Vec<(bool, bool)> = vec![(want_tm, o.overlay)];
+    if o.overlay {
+        attempts.push((want_tm, false));
+    }
+    if want_tm {
+        attempts.push((false, false));
+    }
+    let mut first_err: Option<String> = None;
+    let mut done = None;
+    for (tm, ov) in attempts {
+        match run_capture(o, info, video, t, out, tm, ov) {
+            Ok(()) => {
+                done = Some(tm);
+                if o.overlay && !ov {
+                    note = Some(format!("Frame number could not be drawn: {}", first_err.clone().unwrap_or_default()));
+                }
+                break;
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
         }
-        Err(e) => return Err(e),
-    };
+    }
+    let tonemapped = done.ok_or_else(|| first_err.unwrap_or_else(|| "ffmpeg failed".into()))?;
     let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-    Ok((size, tonemapped))
+    Ok((size, tonemapped, note))
 }
 
 fn problem(size: u64, max: Option<u64>) -> Option<String> {
@@ -384,15 +411,15 @@ pub fn shoot(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, dir: &Path
 }
 
 fn shoot_to(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Path) -> Result<Shot, String> {
-    let (mut size, mut tonemapped) = capture(o, info, video, t, out)?;
+    let (mut size, mut tonemapped, mut note) = capture(o, info, video, t, out)?;
     let mut time = t;
     let mut retaken = false;
     if problem(size, o.max_bytes).is_some() {
         let last = (info.duration - 1.0).max(0.0);
         for off in RETAKE_OFFSETS {
             let t2 = (t + off).clamp(0.0, last);
-            if let Ok((s2, tm2)) = capture(o, info, video, t2, out) {
-                (size, tonemapped, time, retaken) = (s2, tm2, t2, true);
+            if let Ok((s2, tm2, n2)) = capture(o, info, video, t2, out) {
+                (size, tonemapped, time, retaken, note) = (s2, tm2, t2, true, n2);
                 if problem(s2, o.max_bytes).is_none() {
                     break;
                 }
@@ -405,7 +432,7 @@ fn shoot_to(o: &CaptureOpts, info: &VideoInfo, video: &Path, t: f64, out: &Path)
         size,
         tonemapped,
         retaken,
-        warning: problem(size, o.max_bytes),
+        warning: problem(size, o.max_bytes).or(note),
         thumb: thumbnail(out, 360),
     })
 }
@@ -585,9 +612,9 @@ mod tests {
         assert!(raw_info.raw);
         assert!((raw_info.fps - 24.0).abs() < 0.01, "raw fps {}", raw_info.fps);
         assert!((raw_info.duration - 60.0).abs() < 0.1, "raw duration {}", raw_info.duration);
-        for (video, overlay) in [(&sdr, false), (&hdr, true), (&raw, false)] {
+        for (video, is_hdr, overlay) in [(&sdr, false, false), (&sdr, false, true), (&hdr, true, true), (&raw, false, true)] {
             let info = probe(&tools.ffprobe, video).unwrap();
-            assert_eq!(info.hdr, overlay, "HDR detection for {}", video.display());
+            assert_eq!(info.hdr, is_hdr, "HDR detection for {}", video.display());
             let o = CaptureOpts {
                 ffmpeg: tools.ffmpeg.clone(),
                 compression: 6,
@@ -623,8 +650,16 @@ mod tests {
             taken: Default::default(),
         };
         let info = VideoInfo { duration: 1.0, fps: 25.0, width: 720, height: 576, sar: (64, 45), codec: "mpeg2video".into(), transfer: String::new(), hdr: false, raw: false };
-        let chain = filter_chain(&o, &info, 0.0, false);
+        let chain = filter_chain(&o, &info, 0.0, false, false);
         assert_eq!(chain, "scale=1024:576,format=rgb24");
-        assert!(filter_chain(&o, &info, 0.0, true).contains("tonemap=tonemap=mobius:desat=10"));
+        assert!(filter_chain(&o, &info, 0.0, true, false).contains("tonemap=tonemap=mobius:desat=10"));
+        assert!(filter_chain(&o, &info, 0.0, false, true).contains("drawtext="));
+    }
+
+    #[test]
+    fn ffmpeg_error_skips_generic_lines() {
+        let err = b"[vf#0:0 @ 0x1] Error reinitializing filters!\n[out#0/image2 @ 0x2] Terminating thread with return code -22\nConversion failed!\n";
+        assert_eq!(last_line(err), "[vf#0:0 @ 0x1] Error reinitializing filters!");
+        assert_eq!(last_line(b"Conversion failed!\n"), "Conversion failed!");
     }
 }

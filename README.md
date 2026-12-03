@@ -147,3 +147,21 @@ src/
   theme.rs     dark theme and widgets
 assets/logo.svg   app logo (rendered to the .exe icon at build time)
 ```
+
+## Credits
+
+Screenly's screenshot method and several image-host integrations are based on how these
+projects do it:
+
+- [**Upload-Assistant**](https://github.com/Audionut/Upload-Assistant) by Audionut & wastaken7
+  ([UAPL v1.0](https://github.com/Audionut/Upload-Assistant/blob/master/LICENSE)) – screenshot
+  timing (5 %–90 % of the runtime), HDR tone-mapping, retaking blank or oversized frames, and the
+  upload APIs of the tracker image hosts (PTPimg, HDBits img, Seedpool, …).
+- [**upbrr**](https://github.com/autobrr/upbrr) by autobrr (GPL-2.0) – the Imgbox upload flow.
+
+Screenly is an independent program written from scratch in Rust. It contains no source code,
+keys or branding from those projects. It is **not** a fork or an official version of either, and
+it is **not affiliated with or endorsed by** Audionut, wastaken7 or autobrr.
+
+Uploading to a tracker's image host (HDBits, PTP, Seedpool, …) needs your own account on that
+tracker and its API key or passkey. Follow each site's rules.
